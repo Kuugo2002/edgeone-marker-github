@@ -20,6 +20,11 @@ const ASSET_HOSTS = new Set([
   'github-cloud.s3.amazonaws.com',
   'github-production-release-asset-2e65be.s3.amazonaws.com',
 ]);
+const PUBLIC_CONNECT_SOURCES = new Set([
+  "'self'", "'none'", 'api.github.com', 'raw.githubusercontent.com',
+  STATIC_HOST, 'www.githubstatus.com', 'wss://alive.github.com',
+]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const FORWARDED_REQUEST_HEADERS = [
   'accept', 'accept-language', 'range', 'if-range', 'if-match', 'if-none-match',
   'if-modified-since', 'if-unmodified-since', 'user-agent', 'x-requested-with',
@@ -37,7 +42,9 @@ const HTML_TAG = /<!--[\s\S]*?-->|(<(script|style|textarea|title)(?=[\s/>])(?:[^
 function upstreamUrl(incoming) {
   const url = new URL(GITHUB);
   url.pathname = incoming.pathname;
-  url.search = incoming.search;
+  // Strip Makers preview parameters without re-encoding signed download queries.
+  url.search = incoming.search.slice(1).split('&')
+    .filter((part) => !/^(?:eo_token|eo_time)(?:=|$)/.test(part)).join('&');
 
   if (incoming.pathname.startsWith(ASSET_PREFIX)) {
     const assetPath = incoming.pathname.slice(ASSET_PREFIX.length);
@@ -110,7 +117,11 @@ function rewriteContentSecurityPolicy(policy, origin) {
   return policy.split(';').map((directive) => {
     const [name, ...sources] = directive.trim().split(/\s+/);
     if (!name || (name === 'upgrade-insecure-requests' && origin.startsWith('http:'))) return '';
-    const localSources = sources.flatMap((source) => {
+    // Anonymous pages do not use the upstream policy's Actions, Copilot or upload endpoints.
+    const allowed = name === 'connect-src' ? sources.filter((source) => PUBLIC_CONNECT_SOURCES.has(source)) : sources;
+    if (name === 'connect-src' && allowed.length === 0) return "connect-src 'none'";
+    if (allowed.includes("'self'")) return [name, ...allowed].join(' ');
+    const localSources = allowed.flatMap((source) => {
       const match = /^(?:https:\/\/)?([a-z0-9.-]+)(\/[^ ]*)?$/i.exec(source);
       if (!match) return [];
       const [, host, path = '/'] = match;
@@ -118,8 +129,15 @@ function rewriteContentSecurityPolicy(policy, origin) {
       if (host === 'github.com' && path !== '/') return [origin + path];
       return [];
     });
-    return [name, ...sources, ...localSources].join(' ');
+    return [name, ...allowed, ...localSources].join(' ');
   }).filter(Boolean).join('; ');
+}
+
+function redirectResponse(status, location) {
+  return new Response(null, {
+    status,
+    headers: { Location: location, 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' },
+  });
 }
 
 function errorResponse(method, status, message, extraHeaders = {}) {
@@ -144,10 +162,7 @@ export async function onRequest({ request }) {
   if (!upstream) return errorResponse(method, 404, 'Unknown GitHub asset host');
   const isGitHub = upstream.origin === GITHUB;
   if (isGitHub && ACCOUNT_PATH.test(upstream.pathname)) {
-    return new Response(null, {
-      status: 302,
-      headers: { Location: upstream.href, 'Cache-Control': 'no-store' },
-    });
+    return redirectResponse(302, upstream.href);
   }
 
   const requestHeaders = new Headers({ 'Accept-Encoding': 'identity' });
@@ -163,6 +178,22 @@ export async function onRequest({ request }) {
     return errorResponse(method, 502, 'Could not reach GitHub');
   }
 
+  const location = response.headers.get('location');
+  const redirect = location && REDIRECT_STATUSES.has(response.status);
+  const rewrittenLocation = location && rewriteLocation(location, upstream, incoming.origin);
+  if (redirect) {
+    if (response.body) {
+      try {
+        await response.body.cancel();
+      } catch {
+        // The redirect only needs the status and destination.
+      }
+    }
+    return rewrittenLocation
+      ? redirectResponse(response.status, rewrittenLocation)
+      : errorResponse(method, 502, 'Unsupported GitHub redirect');
+  }
+
   const headers = new Headers(response.headers);
   for (const name of (headers.get('connection') ?? '').split(',')) {
     if (name.trim()) headers.delete(name.trim());
@@ -173,14 +204,9 @@ export async function onRequest({ request }) {
   headers.set('Cache-Control', 'private, no-store');
   headers.set('Referrer-Policy', 'no-referrer');
 
-  const location = headers.get('location');
   if (location) {
-    const rewritten = rewriteLocation(location, upstream, incoming.origin);
-    if (!rewritten) {
-      if (response.body) await response.body.cancel();
-      return errorResponse(method, 502, 'Unsupported GitHub redirect');
-    }
-    headers.set('location', rewritten);
+    if (rewrittenLocation) headers.set('location', rewrittenLocation);
+    else headers.delete('location');
   }
 
   const link = headers.get('link');
