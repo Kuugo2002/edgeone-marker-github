@@ -1,0 +1,20 @@
+# Build output and dependencies
+/dist/
+/node_modules/
+
+# EdgeOne and local environment
+/.edgeone
+.env
+.env.*
+!.env.example
+.envrc
+
+# Logs and local verification downloads
+*.log
+/Hello-World.zip
+
+# Editor and operating system files
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
